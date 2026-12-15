@@ -1,0 +1,96 @@
+name: build-arke-aarch64-glibc228
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # GitHub 官方 arm64 runner：公开仓库免费；私有仓库 2 vCPU，计入套餐分钟数。
+    runs-on: ubuntu-24.04-arm
+    # AlmaLinux 8 的 glibc 为 2.28，覆盖银河麒麟 V10 SP3 / UOS V20 的 ABI 基线。
+    container: almalinux:8
+
+    env:
+      # crates/app/build.rs 在非 Windows 目标上默认拒绝构建。
+      ARKE_UNPORTED: "1"
+      # 覆盖 rust-toolchain.toml，避免下载其中声明的 x86_64-pc-windows-msvc target。
+      RUSTUP_TOOLCHAIN: "1.100.0"
+
+    steps:
+      - name: Install base tools
+        run: |
+          dnf -y install git curl tar gzip zstd findutils pkgconf-pkg-config \
+            gcc gcc-c++ make
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build libraries
+        run: |
+          dnf -y install dnf-plugins-core
+          # 官方 build-deps.sh 用的是 crb；AlmaLinux 8 对应 powertools。
+          dnf config-manager --set-enabled powertools || true
+          dnf -y install \
+            alsa-lib-devel fontconfig-devel freetype-devel \
+            wayland-devel libxkbcommon-devel libxkbcommon-x11-devel \
+            libxcb-devel vulkan-loader-devel openssl-devel libzstd-devel \
+            gstreamer1-devel gstreamer1-plugins-base-devel
+
+      - name: Patch package metadata for glibc 2.28
+        run: |
+          sed -i 's/libc6 (>= 2.34)/libc6 (>= 2.28)/' packaging/linux/nfpm.yaml
+          grep -n 'libc6' packaging/linux/nfpm.yaml
+
+      - name: Rust toolchain and cargo-about
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo install cargo-about --locked --features cli
+
+      - name: Install pinned nFPM
+        env:
+          NFPM_VERSION: "2.49.1"
+          NFPM_SHA256: "c28f963b7fca909f4cd26d2b3b0103bd091dcf528850e82bda9beb6ffd610a6d"
+        run: |
+          file="nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${file}"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$file" -C /usr/local/bin nfpm
+          nfpm --version | tail -n 3
+
+      - name: Fetch crates
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # xtask 的 cargo about 带了 --offline；新 fork 必须先填充缓存。
+          cargo fetch --locked
+
+      - name: Build
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo xtask build stable --arch aarch64 --fast
+          # 若 stable 报 changesets 未消费，改用：
+          # cargo xtask build rc --number 1 --arch aarch64 --fast
+
+      - name: Verify glibc baseline
+        run: |
+          bin=$(find target/dist -type f -name arke | head -n 1)
+          echo "binary: $bin"
+          need=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -n 1)
+          echo "glibc needed: $need"
+          test "$(printf '%s\nGLIBC_2.28\n' "$need" | sort -V | tail -n 1)" = "GLIBC_2.28"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arke-linux-aarch64-glibc228
+          path: |
+            dist-fast/*
